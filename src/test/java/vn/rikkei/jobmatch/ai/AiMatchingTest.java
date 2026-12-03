@@ -2,6 +2,7 @@ package vn.rikkei.jobmatch.ai;
 
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,8 +15,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
@@ -38,11 +42,13 @@ class AiMatchingTest {
     private static HttpServer fakeLlmServer;
     private static volatile int fakeStatus = 200;
     private static volatile String fakeReply = "{}";
+    private static volatile long fakeDelayMillis = 0;
+    private static final Queue<String> fakeReplyQueue = new ConcurrentLinkedQueue<>();
     private static final AtomicInteger callCount = new AtomicInteger(0);
     private static final AtomicReference<String> lastAuthHeader = new AtomicReference<>("");
     private static final AtomicReference<String> lastRequestBody = new AtomicReference<>("");
 
-    // AI-CHANGE: [J1, J2] Khởi tạo fake HTTP server thay cho LLM thật khi chạy test tự động
+    // AI-CHANGE: [J1, J2, J4] Fake HTTP server hỗ trợ hàng đợi phản hồi nhiều lần gọi và độ trễ giả lập timeout
     @DynamicPropertySource
     static void configureFakeLlm(DynamicPropertyRegistry registry) throws Exception {
         fakeLlmServer = HttpServer.create(new InetSocketAddress(0), 0);
@@ -51,25 +57,41 @@ class AiMatchingTest {
             lastAuthHeader.set(exchange.getRequestHeaders().getFirst("Authorization"));
             lastRequestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
 
+            long delay = fakeDelayMillis;
+            if (delay > 0) {
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
             byte[] payload;
             if (fakeStatus == 200) {
+                String queued = fakeReplyQueue.poll();
+                String content = queued != null ? queued : fakeReply;
                 String json = new ObjectMapper().writeValueAsString(
                         Map.of("choices", List.of(Map.of("message",
-                                Map.of("role", "assistant", "content", fakeReply)))));
+                                Map.of("role", "assistant", "content", content)))));
                 payload = json.getBytes(StandardCharsets.UTF_8);
             } else {
                 payload = "{\"error\":\"upstream error\"}".getBytes(StandardCharsets.UTF_8);
             }
             exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(fakeStatus, payload.length);
-            exchange.getResponseBody().write(payload);
-            exchange.close();
+            try {
+                exchange.sendResponseHeaders(fakeStatus, payload.length);
+                exchange.getResponseBody().write(payload);
+            } catch (Exception ignored) {
+                // Client có thể đã đóng kết nối do hết thời gian chờ (timeout)
+            } finally {
+                exchange.close();
+            }
         });
         fakeLlmServer.start();
         registry.add("llm.base-url", () -> "http://localhost:" + fakeLlmServer.getAddress().getPort());
         registry.add("llm.api-key", () -> "test-key-placeholder");
         registry.add("llm.model", () -> "gemini-2.5-flash");
-        registry.add("llm.timeout-seconds", () -> "5");
+        registry.add("llm.timeout-seconds", () -> "2");
     }
 
     @AfterAll
@@ -88,10 +110,15 @@ class AiMatchingTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    private final String validCv =
+            "Sinh viên năm cuối chuyên ngành CNTT, có 6 tháng thực tập Java, Spring Boot và cơ sở dữ liệu SQL.";
+
     @BeforeEach
     void resetFakeState() {
         fakeStatus = 200;
         fakeReply = "{}";
+        fakeDelayMillis = 0;
+        fakeReplyQueue.clear();
         callCount.set(0);
         lastAuthHeader.set("");
         lastRequestBody.set("");
@@ -111,8 +138,7 @@ class AiMatchingTest {
                         + "\"matches\":[{\"jobId\":%d,\"title\":\"Ten Gia Mao\",\"company\":\"Cong Ty Gia\",\"score\":92,\"reason\":\"Khớp Java và SQL\"}]}",
                 targetOpen.getId());
 
-        String cv = "Sinh viên năm cuối chuyên ngành CNTT, có 6 tháng thực tập Java, Spring Boot và SQL.";
-        String requestPayload = objectMapper.writeValueAsString(Map.of("cv", cv, "limit", 2));
+        String requestPayload = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2));
 
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -141,8 +167,8 @@ class AiMatchingTest {
 
         String systemMsg = llmReq.path("messages").path(0).path("content").asText();
         String userMsg = llmReq.path("messages").path(1).path("content").asText();
-        assertFalse(systemMsg.contains(cv));
-        assertTrue(userMsg.contains(cv));
+        assertFalse(systemMsg.contains(validCv));
+        assertTrue(userMsg.contains(validCv));
         assertTrue(userMsg.contains(targetOpen.getTitle()));
         for (Job closed : closedJobs) {
             assertFalse(userMsg.contains(closed.getTitle()));
@@ -155,7 +181,6 @@ class AiMatchingTest {
         String tooShort = "CV qua ngan";
         String whitespaceOnly = " ".repeat(60);
         String tooLong = "A".repeat(6001);
-        String validCv = "Sinh viên năm cuối chuyên ngành CNTT, có kinh nghiệm Java, Spring Boot và cơ sở dữ liệu SQL.";
 
         for (String body : List.of(
                 objectMapper.writeValueAsString(Map.of("cv", tooShort)),
@@ -176,10 +201,218 @@ class AiMatchingTest {
         assertEquals(0, callCount.get());
     }
 
-    // AI-CHANGE: [J1] Kiểm tra lỗi HTTP từ LLM hoặc JSON hỏng được xử lý có kiểm soát (503/502), không phát sinh HTTP 500
+    // AI-CHANGE: [J3] Kiểm tra chuẩn hóa skills: trim, bỏ rỗng, bỏ trùng không phân biệt hoa thường (giữ lần đầu) và tối đa 20 kỹ năng
     @Test
-    void llmErrorsAreHandledWithoutHttp500() throws Exception {
-        String validCv = "Sinh viên năm cuối chuyên ngành CNTT, có kinh nghiệm Java, Spring Boot và cơ sở dữ liệu SQL.";
+    void sanitizesSkillsTrimBlankDeduplicateAndCapAt20() throws Exception {
+        List<String> rawSkills = new ArrayList<>();
+        rawSkills.add("  Java  ");
+        rawSkills.add("");
+        rawSkills.add("   ");
+        rawSkills.add("java");
+        rawSkills.add("JAVA");
+        rawSkills.add("  Spring Boot ");
+        rawSkills.add("spring boot");
+        for (int i = 1; i <= 22; i++) {
+            rawSkills.add("Skill-" + i);
+        }
+
+        fakeReply = objectMapper.writeValueAsString(Map.of(
+                "skills", rawSkills,
+                "level", "fresher",
+                "matches", List.of()));
+
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv));
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.skills", hasSize(20)))
+                .andExpect(jsonPath("$.skills[0]").value("Java"))
+                .andExpect(jsonPath("$.skills[1]").value("Spring Boot"))
+                .andExpect(jsonPath("$.skills[2]").value("Skill-1"))
+                .andExpect(jsonPath("$.skills[19]").value("Skill-18"))
+                .andExpect(jsonPath("$.level").value("FRESHER"));
+
+        assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [J3, J4] Kiểm tra level không hợp lệ hoặc thiếu được đưa về null và không kích hoạt retry
+    @Test
+    void invalidOrMissingLevelBecomesNullWithoutRetry() throws Exception {
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv));
+
+        fakeReply = "{\"skills\":[\"Java\"],\"level\":\"SENIOR\",\"matches\":[]}";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value(nullValue()));
+        assertEquals(1, callCount.get());
+
+        callCount.set(0);
+        fakeReply = "{\"skills\":[\"Java\"],\"matches\":[]}";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value(nullValue()));
+        assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [J3] Kiểm tra chuẩn hóa matches: loại id lạ/CLOSED/trùng, làm tròn & kẹp score [0..100], sort score DESC rồi jobId ASC, cắt limit và dùng title/company từ CSDL
+    @Test
+    void sanitizesMatchesFiltersInvalidIdsDeduplicatesClampsSortsAndAppliesLimit() throws Exception {
+        List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
+        List<Job> closedJobs = jobRepository.findByStatusOrderByIdAsc("CLOSED");
+        assertTrue(openJobs.size() >= 4);
+        assertFalse(closedJobs.isEmpty());
+
+        Job job1 = openJobs.get(0); // id nhỏ hơn
+        Job job2 = openJobs.get(1);
+        Job job3 = openJobs.get(2);
+        Job job4 = openJobs.get(3);
+        Job closedJob = closedJobs.get(0);
+
+        // Thứ tự cố tình xáo trộn, chứa id không tồn tại, id CLOSED, id trùng, score âm/vượt 100/lẻ/bằng nhau
+        List<Map<String, Object>> rawMatches = List.of(
+                Map.of("jobId", 999999L, "title", "Bia", "company", "Bia", "score", 99, "reason", "Không tồn tại"),
+                Map.of("jobId", closedJob.getId(), "title", "Dong", "company", "Dong", "score", 98, "reason", "Tin đã đóng"),
+                Map.of("jobId", job3.getId(), "title", "Gia 3", "company", "Gia 3", "score", 135.7, "reason", "Trên 100 -> 100"),
+                Map.of("jobId", job2.getId(), "title", "Gia 2", "company", "Gia 2", "score", 85.6, "reason", "Làm tròn -> 86"),
+                Map.of("jobId", job1.getId(), "title", "Gia 1", "company", "Gia 1", "score", 86.2, "reason", "Làm tròn -> 86 (cùng score, id nhỏ hơn)"),
+                Map.of("jobId", job2.getId(), "title", "Trung 2", "company", "Trung 2", "score", 95, "reason", "Bị bỏ do trùng job2"),
+                Map.of("jobId", job4.getId(), "title", "Gia 4", "company", "Gia 4", "score", -12.4, "reason", "Âm -> 0 (bị cắt bởi limit=3)")
+        );
+
+        fakeReply = objectMapper.writeValueAsString(Map.of(
+                "skills", List.of("Java"),
+                "level", "JUNIOR",
+                "matches", rawMatches));
+
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 3));
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matches", hasSize(3)))
+                // #0: job3 với score 100
+                .andExpect(jsonPath("$.matches[0].jobId").value(job3.getId()))
+                .andExpect(jsonPath("$.matches[0].title").value(job3.getTitle()))
+                .andExpect(jsonPath("$.matches[0].company").value(job3.getCompany()))
+                .andExpect(jsonPath("$.matches[0].score").value(100))
+                // #1: cùng score 86, job1 (id nhỏ hơn) đứng trước job2
+                .andExpect(jsonPath("$.matches[1].jobId").value(job1.getId()))
+                .andExpect(jsonPath("$.matches[1].title").value(job1.getTitle()))
+                .andExpect(jsonPath("$.matches[1].company").value(job1.getCompany()))
+                .andExpect(jsonPath("$.matches[1].score").value(86))
+                // #2: job2 giữ score lần đầu 86 (không bị ghi đè bởi lần trùng 95)
+                .andExpect(jsonPath("$.matches[2].jobId").value(job2.getId()))
+                .andExpect(jsonPath("$.matches[2].title").value(job2.getTitle()))
+                .andExpect(jsonPath("$.matches[2].company").value(job2.getCompany()))
+                .andExpect(jsonPath("$.matches[2].score").value(86));
+
+        // Kiểm tra thêm kẹp cận dưới 0 với limit=4
+        String payloadLimit4 = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 4));
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payloadLimit4))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matches", hasSize(4)))
+                .andExpect(jsonPath("$.matches[3].jobId").value(job4.getId()))
+                .andExpect(jsonPath("$.matches[3].score").value(0));
+    }
+
+    // AI-CHANGE: [J4] Kiểm tra trích xuất JSON an toàn từ markdown code fence và văn bản có chữ/ngoặc thừa trước sau
+    @Test
+    void extractsJsonFromMarkdownFenceAndSurroundingExplanationText() throws Exception {
+        List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
+        Job target = openJobs.get(0);
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 1));
+
+        // Trường hợp 1: bọc trong khối markdown ```json ... ```
+        fakeReply = """
+                Dưới đây là kết quả phân tích:
+                ```json
+                {"skills":["Java"],"level":"INTERN","matches":[{"jobId":%d,"score":88,"reason":"Khớp {Java, SQL}"}]}
+                ```
+                Chúc bạn thành công!
+                """.formatted(target.getId());
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("INTERN"))
+                .andExpect(jsonPath("$.matches[0].jobId").value(target.getId()))
+                .andExpect(jsonPath("$.matches[0].reason").value("Khớp {Java, SQL}"));
+        assertEquals(1, callCount.get());
+
+        // Trường hợp 2: không markdown, có chữ thừa và dấu {nhiễu} trước/sau + ngoặc {} trong chuỗi reason
+        callCount.set(0);
+        fakeReply = ("Gợi ý {tham khảo} như sau: "
+                + "{\"skills\":[\"SQL\"],\"level\":\"FRESHER\",\"matches\":[{\"jobId\":%d,\"score\":77,\"reason\":\"Phù hợp {backend}\"}]}"
+                + " — hết phần trả lời.").formatted(target.getId());
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.skills[0]").value("SQL"))
+                .andExpect(jsonPath("$.matches[0].reason").value("Phù hợp {backend}"));
+        assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [J4] Kiểm tra retry đúng 1 lần khi JSON đầu lỗi và trả 200 nếu lần 2 hợp lệ; trả 502 nếu cả 2 lần lỗi
+    @Test
+    void retriesOnceOnBadJsonThenSucceedsOrReturns502() throws Exception {
+        List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
+        Job target = openJobs.get(0);
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv));
+
+        // Lần 1 hỏng JSON, lần 2 hợp lệ -> thành công, callCount = 2
+        fakeReplyQueue.add("day khong phai json");
+        fakeReplyQueue.add("{\"skills\":[\"Java\"],\"level\":\"FRESHER\",\"matches\":[{\"jobId\":"
+                + target.getId() + ",\"score\":90,\"reason\":\"OK\"}]}");
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matches", hasSize(1)))
+                .andExpect(jsonPath("$.matches[0].jobId").value(target.getId()));
+        assertEquals(2, callCount.get());
+
+        // Cả 2 lần đều hỏng JSON -> 502 AI_BAD_OUTPUT, callCount = 2
+        callCount.set(0);
+        fakeReplyQueue.clear();
+        fakeReplyQueue.add("phan hoi loi 1");
+        fakeReplyQueue.add("phan hoi loi 2");
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.status").value(502))
+                .andExpect(jsonPath("$.error").value("AI_BAD_OUTPUT"));
+        assertEquals(2, callCount.get());
+    }
+
+    // AI-CHANGE: [J4] Kiểm tra JSON hợp lệ nhưng matches/skills rỗng không kích hoạt retry (callCount = 1)
+    @Test
+    void validJsonWithEmptyMatchesAndSkillsDoesNotRetry() throws Exception {
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv));
+        fakeReply = "{\"skills\":[],\"level\":\"MIDDLE\",\"matches\":[]}";
+
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.skills", hasSize(0)))
+                .andExpect(jsonPath("$.level").value("MIDDLE"))
+                .andExpect(jsonPath("$.matches", hasSize(0)));
+
+        assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [J4] Kiểm tra HTTP lỗi hoặc timeout trả 503 AI_UNAVAILABLE và không retry trong nhiệm vụ này
+    @Test
+    void llmHttpErrorAndTimeoutReturn503WithoutRetry() throws Exception {
         String payload = objectMapper.writeValueAsString(Map.of("cv", validCv));
 
         fakeStatus = 503;
@@ -189,14 +422,17 @@ class AiMatchingTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.status").value(503))
                 .andExpect(jsonPath("$.error").value("AI_UNAVAILABLE"));
+        assertEquals(1, callCount.get());
 
+        callCount.set(0);
         fakeStatus = 200;
-        fakeReply = "day khong phai json";
+        fakeDelayMillis = 2500;
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(payload))
-                .andExpect(status().isBadGateway())
-                .andExpect(jsonPath("$.status").value(502))
-                .andExpect(jsonPath("$.error").value("AI_BAD_OUTPUT"));
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.status").value(503))
+                .andExpect(jsonPath("$.error").value("AI_UNAVAILABLE"));
+        assertEquals(1, callCount.get());
     }
 }

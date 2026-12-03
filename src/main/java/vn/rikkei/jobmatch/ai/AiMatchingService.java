@@ -11,9 +11,13 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,6 +27,10 @@ import vn.rikkei.jobmatch.job.JobRepository;
 
 @Service
 public class AiMatchingService {
+
+    // AI-CHANGE: [J3] Giới hạn tối đa số kỹ năng và tập cấp độ hợp lệ khi chuẩn hóa đầu ra LLM
+    private static final int MAX_SKILLS = 20;
+    private static final Set<String> VALID_LEVELS = Set.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
 
     private final JobRepository jobRepository;
     private final LlmProperties llmProperties;
@@ -53,8 +61,9 @@ public class AiMatchingService {
         String systemPrompt = buildSystemPrompt();
         String userPrompt = buildUserPrompt(req.cv(), openJobs, limit);
 
-        String content = callChatCompletions(systemPrompt, userPrompt);
-        return parseAndMapResponse(content, openJobsById, limit);
+        // AI-CHANGE: [J4] Gọi LLM và trích xuất JSON; nếu JSON lỗi/sai cấu trúc gốc thì retry đúng 1 lần (tối đa 2 lần gọi)
+        JsonNode root = callAndParseWithSingleRetry(systemPrompt, userPrompt);
+        return sanitizeAndMapResponse(root, openJobsById, limit);
     }
 
     // AI-CHANGE: [J2] Prompt hệ thống quy định vai trò, quy tắc chống bịa id và định dạng JSON bắt buộc (không ghép nội dung CV vào system)
@@ -142,63 +151,209 @@ public class AiMatchingService {
         }
     }
 
-    // AI-CHANGE: [J1] Parse JSON từ LLM và ánh xạ matches bằng dữ liệu title/company lấy từ CSDL (không tin tên Job từ LLM)
-    private AiMatchResponse parseAndMapResponse(String content, Map<Long, Job> openJobsById, int limit) {
+    // AI-CHANGE: [J4] Gọi LLM tối đa 2 lần nếu lần đầu trả nội dung không trích xuất/parse được JSON hợp lệ (không retry lỗi kết nối, timeout hoặc HTTP != 200)
+    private JsonNode callAndParseWithSingleRetry(String systemPrompt, String userPrompt) {
         try {
-            JsonNode root = objectMapper.readTree(content);
-            if (!root.isObject()) {
-                throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
-                        "AI trả kết quả không hợp lệ");
+            String firstContent = callChatCompletions(systemPrompt, userPrompt);
+            return extractAndParseRoot(firstContent);
+        } catch (BusinessException firstEx) {
+            if (!"AI_BAD_OUTPUT".equals(firstEx.getCode())) {
+                throw firstEx;
             }
+            String retryContent = callChatCompletions(systemPrompt, userPrompt);
+            return extractAndParseRoot(retryContent);
+        }
+    }
 
-            List<String> skills = new ArrayList<>();
-            JsonNode skillsNode = root.path("skills");
-            if (skillsNode.isArray()) {
-                for (JsonNode s : skillsNode) {
-                    if (s.isTextual()) {
-                        String trimmed = s.asText().trim();
-                        if (!trimmed.isEmpty()) {
-                            skills.add(trimmed);
-                        }
-                    }
-                }
-            }
-
-            JsonNode levelNode = root.path("level");
-            String level = levelNode.isTextual() && !levelNode.asText().isBlank()
-                    ? levelNode.asText().trim().toUpperCase()
-                    : null;
-
-            List<AiMatchResponse.MatchItem> matches = new ArrayList<>();
-            JsonNode matchesNode = root.path("matches");
-            if (matchesNode.isArray()) {
-                for (JsonNode m : matchesNode) {
-                    if (matches.size() >= limit) {
-                        break;
-                    }
-                    if (!m.path("jobId").canConvertToLong()) {
-                        continue;
-                    }
-                    long jobId = m.path("jobId").asLong();
-                    Job dbJob = openJobsById.get(jobId);
-                    if (dbJob == null) {
-                        continue;
-                    }
-                    int score = (int) Math.round(m.path("score").asDouble(0));
-                    String reason = m.path("reason").asText("");
-                    matches.add(new AiMatchResponse.MatchItem(
-                            dbJob.getId(),
-                            dbJob.getTitle(),
-                            dbJob.getCompany(),
-                            score,
-                            reason));
-                }
-            }
-
-            return new AiMatchResponse(skills, level, matches, llmProperties.getModel());
-        } catch (JsonProcessingException ex) {
+    // AI-CHANGE: [J4] Trích xuất JSON object an toàn từ JSON thuần, markdown code fence hoặc văn bản thừa trước/sau (xử lý đúng ngoặc nhọn trong chuỗi)
+    private JsonNode extractAndParseRoot(String content) {
+        if (content == null || content.isBlank()) {
             throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
                     "AI trả kết quả không hợp lệ");
         }
+
+        // Ưu tiên tìm bên trong các khối markdown code fence nếu có
+        int fenceStart = content.indexOf("```");
+        while (fenceStart >= 0) {
+            int lineEnd = content.indexOf('\n', fenceStart + 3);
+            if (lineEnd < 0) {
+                break;
+            }
+            int fenceEnd = content.indexOf("```", lineEnd + 1);
+            if (fenceEnd < 0) {
+                break;
+            }
+            String fenced = content.substring(lineEnd + 1, fenceEnd);
+            JsonNode parsedFromFence = findFirstValidJsonObject(fenced);
+            if (parsedFromFence != null) {
+                return parsedFromFence;
+            }
+            fenceStart = content.indexOf("```", fenceEnd + 3);
+        }
+
+        JsonNode parsed = findFirstValidJsonObject(content);
+        if (parsed != null) {
+            return parsed;
+        }
+        throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
+                "AI trả kết quả không hợp lệ");
+    }
+
+    // AI-CHANGE: [J4] Quét cặp ngoặc {} cân bằng bỏ qua {} nằm trong chuỗi JSON, tránh cắt chuỗi đơn giản làm hỏng JSON lồng nhau
+    private JsonNode findFirstValidJsonObject(String text) {
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            if (text.charAt(i) != '{') {
+                continue;
+            }
+            int end = findMatchingBrace(text, i);
+            if (end < 0) {
+                continue;
+            }
+            String candidate = text.substring(i, end + 1);
+            try {
+                JsonNode node = objectMapper.readTree(candidate);
+                if (isUsableRootObject(node)) {
+                    return node;
+                }
+            } catch (JsonProcessingException ignored) {
+                // Bỏ qua đoạn {} không phải JSON hợp lệ trong văn bản giải thích và thử vị trí tiếp theo
+            }
+        }
+        return null;
+    }
+
+    private int findMatchingBrace(String text, int openIndex) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = openIndex; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else {
+                if (c == '"') {
+                    inString = true;
+                } else if (c == '{') {
+                    depth++;
+                } else if (c == '}') {
+                    depth--;
+                    if (depth == 0) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    // AI-CHANGE: [J4] Chỉ chấp nhận JSON object gốc có cấu trúc xử lý được an toàn (skills/matches nếu có phải là array hoặc null)
+    private boolean isUsableRootObject(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return false;
+        }
+        boolean hasExpectedField = node.has("skills") || node.has("level") || node.has("matches");
+        if (!hasExpectedField) {
+            return false;
+        }
+        if (node.has("skills") && !node.get("skills").isNull() && !node.get("skills").isArray()) {
+            return false;
+        }
+        if (node.has("matches") && !node.get("matches").isNull() && !node.get("matches").isArray()) {
+            return false;
+        }
+        return true;
+    }
+
+    // AI-CHANGE: [J3] Chuẩn hóa skills, level và matches từ JSON của LLM; đối chiếu Job OPEN và lấy title/company từ CSDL
+    private AiMatchResponse sanitizeAndMapResponse(JsonNode root, Map<Long, Job> openJobsById, int limit) {
+        List<String> skills = sanitizeSkills(root.path("skills"));
+        String level = sanitizeLevel(root.path("level"));
+        List<AiMatchResponse.MatchItem> matches = sanitizeMatches(root.path("matches"), openJobsById, limit);
+        return new AiMatchResponse(skills, level, matches, llmProperties.getModel());
+    }
+
+    // AI-CHANGE: [J3] Trim skills, bỏ rỗng, bỏ trùng không phân biệt hoa/thường (giữ lần đầu), tối đa 20 kỹ năng
+    private List<String> sanitizeSkills(JsonNode skillsNode) {
+        List<String> skills = new ArrayList<>();
+        if (!skillsNode.isArray()) {
+            return skills;
+        }
+        Set<String> seenLower = new HashSet<>();
+        for (JsonNode s : skillsNode) {
+            if (skills.size() >= MAX_SKILLS) {
+                break;
+            }
+            if (!s.isTextual()) {
+                continue;
+            }
+            String trimmed = s.asText().trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            if (seenLower.add(lower)) {
+                skills.add(trimmed);
+            }
+        }
+        return skills;
+    }
+
+    // AI-CHANGE: [J3] Chỉ chấp nhận INTERN, FRESHER, JUNIOR, MIDDLE (không phân biệt hoa/thường); giá trị khác hoặc thiếu trả null
+    private String sanitizeLevel(JsonNode levelNode) {
+        if (!levelNode.isTextual()) {
+            return null;
+        }
+        String normalized = levelNode.asText().trim().toUpperCase(Locale.ROOT);
+        return VALID_LEVELS.contains(normalized) ? normalized : null;
+    }
+
+    // AI-CHANGE: [J3] Lọc jobId thuộc Job OPEN, bỏ trùng (giữ lần đầu), làm tròn và kẹp score [0..100], sort score DESC rồi jobId ASC, cắt theo limit
+    private List<AiMatchResponse.MatchItem> sanitizeMatches(
+            JsonNode matchesNode, Map<Long, Job> openJobsById, int limit) {
+        if (!matchesNode.isArray()) {
+            return List.of();
+        }
+        List<AiMatchResponse.MatchItem> validMatches = new ArrayList<>();
+        Set<Long> seenJobIds = new HashSet<>();
+        for (JsonNode m : matchesNode) {
+            if (!m.isObject() || !m.path("jobId").canConvertToLong()) {
+                continue;
+            }
+            long jobId = m.path("jobId").asLong();
+            Job dbJob = openJobsById.get(jobId);
+            if (dbJob == null || !seenJobIds.add(jobId)) {
+                continue;
+            }
+            JsonNode scoreNode = m.path("score");
+            if (!scoreNode.isNumber()) {
+                continue;
+            }
+            double rawScore = scoreNode.asDouble();
+            if (!Double.isFinite(rawScore)) {
+                continue;
+            }
+            int score = (int) Math.max(0L, Math.min(100L, Math.round(rawScore)));
+            String reason = m.path("reason").isTextual() ? m.path("reason").asText().trim() : "";
+            validMatches.add(new AiMatchResponse.MatchItem(
+                    dbJob.getId(),
+                    dbJob.getTitle(),
+                    dbJob.getCompany(),
+                    score,
+                    reason));
+        }
+
+        validMatches.sort(Comparator.comparingInt(AiMatchResponse.MatchItem::score).reversed()
+                .thenComparingLong(AiMatchResponse.MatchItem::jobId));
+        if (validMatches.size() > limit) {
+            return List.copyOf(validMatches.subList(0, limit));
+        }
+        return validMatches;
     }
 }
