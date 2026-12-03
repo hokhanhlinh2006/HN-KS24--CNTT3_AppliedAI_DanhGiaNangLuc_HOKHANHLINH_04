@@ -17,8 +17,10 @@ import vn.rikkei.jobmatch.job.JobRepository;
 @Transactional
 public class ApplicationService {
 
+    // AI-CHANGE: [F2] Tập trạng thái hồ sơ hợp lệ để kiểm tra tham số lọc status
     private static final Set<String> VALID_STATUSES = Set.of("SUBMITTED", "REVIEWING", "REJECTED", "HIRED");
 
+    // AI-CHANGE: [F1] Quy định các bước chuyển trạng thái hợp lệ của hồ sơ ứng tuyển
     private static final Map<String, Set<String>> ALLOWED_TRANSITIONS = Map.of(
             "SUBMITTED", Set.of("REVIEWING", "REJECTED"),
             "REVIEWING", Set.of("REJECTED", "HIRED")
@@ -35,6 +37,7 @@ public class ApplicationService {
     public ApplicationResponse apply(Long jobId, ApplyRequest req) {
         Job job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy tin tuyển dụng id=" + jobId));
+        // AI-CHANGE: [B3] Chặn ứng tuyển vào tin tuyển dụng đã đóng (CLOSED), trả 409 JOB_CLOSED
         if (!"OPEN".equals(job.getStatus())) {
             throw new BusinessException(HttpStatus.CONFLICT, "JOB_CLOSED", "Tin tuyển dụng đã đóng");
         }
@@ -56,11 +59,13 @@ public class ApplicationService {
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy hồ sơ ứng tuyển id=" + id));
         String current = application.getStatus();
         String next = req.status();
+        // AI-CHANGE: [F1] Kiểm tra bước chuyển trạng thái hợp lệ, không hợp lệ trả 409 INVALID_TRANSITION
         Set<String> allowed = ALLOWED_TRANSITIONS.getOrDefault(current, Set.of());
         if (!allowed.contains(next)) {
             throw new BusinessException(HttpStatus.CONFLICT, "INVALID_TRANSITION",
                     "Không thể chuyển trạng thái từ " + current + " sang " + next);
         }
+        // AI-CHANGE: [F1] Cập nhật trạng thái hồ sơ và tự động đóng tin (CLOSED) khi chuyển sang HIRED trong cùng transaction
         application.setStatus(next);
         if ("HIRED".equals(next)) {
             application.getJob().setStatus("CLOSED");
@@ -71,10 +76,12 @@ public class ApplicationService {
     /** Lấy danh sách hồ sơ của một tin (lọc theo status nếu có), sắp theo appliedAt tăng dần rồi id tăng dần. */
     @Transactional(readOnly = true)
     public List<ApplicationResponse> listByJob(Long jobId, String status) {
+        // AI-CHANGE: [F2] Kiểm tra tham số lọc status tùy chọn, giá trị lạ trả 400 BAD_REQUEST
         String normalizedStatus = status == null || status.isBlank() ? null : status.trim().toUpperCase();
         if (normalizedStatus != null && !VALID_STATUSES.contains(normalizedStatus)) {
             throw new BadRequestException("status không hợp lệ: " + status);
         }
+        // AI-CHANGE: [F2] Kiểm tra Job tồn tại (404 NOT_FOUND), lọc theo status nếu có, sắp xếp appliedAt ASC rồi id ASC (trả [] nếu rỗng)
         jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy tin tuyển dụng id=" + jobId));
         List<JobApplication> apps = normalizedStatus == null

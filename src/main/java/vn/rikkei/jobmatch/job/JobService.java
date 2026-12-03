@@ -16,6 +16,7 @@ import vn.rikkei.jobmatch.common.ResourceNotFoundException;
 @Transactional(readOnly = true)
 public class JobService {
 
+    // AI-CHANGE: [F3] Danh sách 4 cấp độ cố định theo đúng thứ tự trả về thống kê
     private static final List<String> STATS_LEVELS = List.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
 
     private final JobRepository jobRepository;
@@ -36,6 +37,7 @@ public class JobService {
         return PageResponse.from(jobRepository.search(lv, sk, p).map(JobResponse::from));
     }
 
+    // AI-CHANGE: [B2] Chi tiết tin tuyển dụng vẫn trả về cả tin CLOSED (không lọc theo status OPEN như danh sách)
     public JobResponse getById(Long id) {
         return jobRepository.findById(id).map(JobResponse::from)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy tin tuyển dụng id=" + id));
@@ -53,6 +55,7 @@ public class JobService {
                         row -> row.getLevel().toUpperCase(),
                         JobRepository.LevelCount::getCount,
                         Long::sum));
+        // AI-CHANGE: [F3] Tổng hợp số tin OPEN và tổng số hồ sơ (mọi trạng thái) cho đủ 4 cấp độ, thiếu dữ liệu trả 0
         List<JobStatsResponse.LevelStats> byLevel = STATS_LEVELS.stream()
                 .map(lv -> new JobStatsResponse.LevelStats(
                         lv,

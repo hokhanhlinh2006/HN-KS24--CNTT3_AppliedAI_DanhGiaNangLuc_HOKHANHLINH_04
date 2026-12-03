@@ -27,12 +27,14 @@ public class ApplicationController {
         return ResponseEntity.created(URI.create("/api/applications/" + res.id())).body(res);
     }
 
+    // AI-CHANGE: [F1] Endpoint cập nhật trạng thái hồ sơ ứng tuyển
     @PatchMapping("/api/applications/{id}/status")
     public ApplicationResponse updateStatus(@PathVariable Long id,
                                             @Valid @RequestBody UpdateApplicationStatusRequest req) {
         return applicationService.updateStatus(id, req);
     }
 
+    // AI-CHANGE: [F2] Endpoint lấy danh sách hồ sơ của một Job theo thứ tự appliedAt tăng dần rồi id tăng dần
     @GetMapping("/api/jobs/{id}/applications")
     public List<ApplicationResponse> listByJob(@PathVariable Long id,
                                                @RequestParam(required = false) String status) {

@@ -26,6 +26,7 @@ public class JobController {
         return jobService.search(level, skill, page, size);
     }
 
+    // AI-CHANGE: [F3] Endpoint thống kê theo đủ 4 cấp độ INTERN, FRESHER, JUNIOR, MIDDLE
     @GetMapping("/stats")
     public JobStatsResponse getStats() {
         return jobService.getStats();
