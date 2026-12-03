@@ -15,6 +15,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +115,9 @@ class AiMatchingTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private AiMatchCache aiMatchCache;
+
     private final String validCv =
             "Sinh viên năm cuối chuyên ngành CNTT, có 6 tháng thực tập Java, Spring Boot và cơ sở dữ liệu SQL.";
 
@@ -122,6 +130,8 @@ class AiMatchingTest {
         callCount.set(0);
         lastAuthHeader.set("");
         lastRequestBody.set("");
+        aiMatchCache.clear();
+        aiMatchCache.setClock(Clock.systemUTC());
     }
 
     // AI-CHANGE: [J1, J2] Kiểm tra request hợp lệ: gửi đúng header/model/messages, không đưa Job CLOSED vào prompt và lấy title/company từ CSDL
@@ -250,6 +260,7 @@ class AiMatchingTest {
         assertEquals(1, callCount.get());
 
         callCount.set(0);
+        aiMatchCache.clear();
         fakeReply = "{\"skills\":[\"Java\"],\"matches\":[]}";
         mvc.perform(post("/api/ai/match")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -348,6 +359,7 @@ class AiMatchingTest {
 
         // Trường hợp 2: không markdown, có chữ thừa và dấu {nhiễu} trước/sau + ngoặc {} trong chuỗi reason
         callCount.set(0);
+        aiMatchCache.clear();
         fakeReply = ("Gợi ý {tham khảo} như sau: "
                 + "{\"skills\":[\"SQL\"],\"level\":\"FRESHER\",\"matches\":[{\"jobId\":%d,\"score\":77,\"reason\":\"Phù hợp {backend}\"}]}"
                 + " — hết phần trả lời.").formatted(target.getId());
@@ -381,6 +393,7 @@ class AiMatchingTest {
 
         // Cả 2 lần đều hỏng JSON -> 502 AI_BAD_OUTPUT, callCount = 2
         callCount.set(0);
+        aiMatchCache.clear();
         fakeReplyQueue.clear();
         fakeReplyQueue.add("phan hoi loi 1");
         fakeReplyQueue.add("phan hoi loi 2");
@@ -434,5 +447,185 @@ class AiMatchingTest {
                 .andExpect(jsonPath("$.status").value(503))
                 .andExpect(jsonPath("$.error").value("AI_UNAVAILABLE"));
         assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [JA1] Kiểm tra cùng CV sau trim + cùng limit (kể cả limit mặc định 3) dùng chung cache, trả đúng response cũ và không gọi LLM lần 2
+    @Test
+    void sameTrimmedCvAndSameLimitUsesCacheWithoutCallingLlmAgain() throws Exception {
+        List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
+        Job target = openJobs.get(0);
+        fakeReply = ("{\"skills\":[\"Java\",\"SQL\"],\"level\":\"FRESHER\",\"matches\":[{\"jobId\":"
+                + target.getId() + ",\"score\":91,\"reason\":\"Khớp kỹ năng\"}]}").formatted();
+
+        String paddedCv = "   " + validCv + "   ";
+        String firstBody = mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", paddedCv, "limit", 2))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.matches[0].jobId").value(target.getId()))
+                .andExpect(jsonPath("$.matches[0].score").value(91))
+                .andReturn().getResponse().getContentAsString();
+        assertEquals(1, callCount.get());
+
+        // Gửi lại cùng CV đã trim và cùng limit=2: phải trả nguyên response đã cache và callCount vẫn = 1
+        String secondBody = mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        assertEquals(1, callCount.get());
+        assertEquals(firstBody, secondBody);
+
+        // Kiểm tra bỏ qua limit (mặc định 3) và truyền limit=3 dùng chung cache key
+        callCount.set(0);
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv))))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 3))))
+                .andExpect(status().isOk());
+        assertEquals(1, callCount.get());
+    }
+
+    // AI-CHANGE: [JA1] Kiểm tra cùng CV khác limit hoặc khác CV phải dùng cache key riêng và đều gọi LLM
+    @Test
+    void differentLimitOrDifferentCvCallsLlmSeparately() throws Exception {
+        fakeReply = "{\"skills\":[\"Java\"],\"level\":\"FRESHER\",\"matches\":[]}";
+
+        // Cùng CV nhưng limit=2 và limit=3 -> 2 lần gọi LLM
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2))))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 3))))
+                .andExpect(status().isOk());
+        assertEquals(2, callCount.get());
+
+        // Khác CV cùng limit=2 -> gọi LLM riêng
+        callCount.set(0);
+        aiMatchCache.clear();
+        String otherCv = "Ứng viên Frontend có 1 năm kinh nghiệm React, TypeScript, CSS và HTML5.";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2))))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("cv", otherCv, "limit", 2))))
+                .andExpect(status().isOk());
+        assertEquals(2, callCount.get());
+    }
+
+    // AI-CHANGE: [JA1] Kiểm tra không lưu cache khi gặp lỗi AI_BAD_OUTPUT (502) hoặc AI_UNAVAILABLE (503)
+    @Test
+    void errorResponsesAreNotCachedAndNextRequestCallsLlmAgain() throws Exception {
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2));
+
+        // 1. Gặp 502 AI_BAD_OUTPUT (2 lần gọi do J4 retry): không cache, request kế tiếp gọi LLM lại và thành công
+        fakeReplyQueue.add("invalid json 1");
+        fakeReplyQueue.add("invalid json 2");
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.error").value("AI_BAD_OUTPUT"));
+        assertEquals(2, callCount.get());
+
+        fakeReply = "{\"skills\":[\"Java\"],\"level\":\"FRESHER\",\"matches\":[]}";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk());
+        assertEquals(3, callCount.get());
+
+        // 2. Xóa cache và thử gặp 503 AI_UNAVAILABLE: không cache, request kế tiếp gọi LLM lại và thành công
+        aiMatchCache.clear();
+        callCount.set(0);
+        fakeStatus = 503;
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.error").value("AI_UNAVAILABLE"));
+        assertEquals(1, callCount.get());
+
+        fakeStatus = 200;
+        fakeReply = "{\"skills\":[\"SQL\"],\"level\":\"INTERN\",\"matches\":[]}";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("INTERN"));
+        assertEquals(2, callCount.get());
+    }
+
+    // AI-CHANGE: [JA1] Kiểm tra hết hạn cache đúng 10 phút bằng MutableClock (không dùng Thread.sleep 10 phút)
+    @Test
+    void expiresCacheExactlyAfter10MinutesUsingControlledClock() throws Exception {
+        MutableClock testClock = new MutableClock(Instant.parse("2026-12-03T06:00:00Z"));
+        aiMatchCache.setClock(testClock);
+
+        String payload = objectMapper.writeValueAsString(Map.of("cv", validCv, "limit", 2));
+        fakeReply = "{\"skills\":[\"Java\"],\"level\":\"INTERN\",\"matches\":[]}";
+
+        // t = 0: gọi LLM lần 1 và lưu cache
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("INTERN"));
+        assertEquals(1, callCount.get());
+
+        // t = +9 phút 59 giây: vẫn còn hạn -> lấy từ cache, không gọi LLM
+        testClock.advance(Duration.ofMinutes(9).plusSeconds(59));
+        fakeReply = "{\"skills\":[\"Python\"],\"level\":\"JUNIOR\",\"matches\":[]}";
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("INTERN"));
+        assertEquals(1, callCount.get());
+
+        // t = +10 phút 00 giây: hết hạn -> gọi LLM lại và trả kết quả mới
+        testClock.advance(Duration.ofSeconds(1));
+        mvc.perform(post("/api/ai/match")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(payload))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.level").value("JUNIOR"))
+                .andExpect(jsonPath("$.skills[0]").value("Python"));
+        assertEquals(2, callCount.get());
+    }
+
+    // AI-CHANGE: [JA1] Đồng hồ giả lập phục vụ kiểm thử thời gian hết hạn 10 phút của cache
+    private static final class MutableClock extends Clock {
+        private Instant current;
+
+        private MutableClock(Instant initial) {
+            this.current = initial;
+        }
+
+        private void advance(Duration duration) {
+            this.current = this.current.plus(duration);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current;
+        }
     }
 }

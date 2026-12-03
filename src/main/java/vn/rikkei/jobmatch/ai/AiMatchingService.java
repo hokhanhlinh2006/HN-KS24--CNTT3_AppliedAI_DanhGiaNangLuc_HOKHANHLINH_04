@@ -35,35 +35,61 @@ public class AiMatchingService {
     private final JobRepository jobRepository;
     private final LlmProperties llmProperties;
     private final ObjectMapper objectMapper;
+    private final AiMatchCache aiMatchCache;
 
-    public AiMatchingService(JobRepository jobRepository, LlmProperties llmProperties, ObjectMapper objectMapper) {
+    public AiMatchingService(
+            JobRepository jobRepository,
+            LlmProperties llmProperties,
+            ObjectMapper objectMapper,
+            AiMatchCache aiMatchCache) {
         this.jobRepository = jobRepository;
         this.llmProperties = llmProperties;
         this.objectMapper = objectMapper;
+        this.aiMatchCache = aiMatchCache;
     }
 
-    // AI-CHANGE: [J1, J2] Lấy danh sách Job OPEN từ CSDL, dựng prompt system/user, gọi LLM và ánh xạ kết quả với title/company lấy từ CSDL
+    // AI-CHANGE: [J1, J2, JA1] Kiểm tra cache 10 phút theo (cv.trim(), limit); nếu miss mới khóa theo key, gọi LLM và chỉ cache khi thành công
     @Transactional(readOnly = true)
     public AiMatchResponse match(AiMatchRequest req) {
-        if (!llmProperties.hasApiKey()) {
-            throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE",
-                    "Dịch vụ AI tạm thời không khả dụng");
-        }
-
-        // AI-CHANGE: [J2] Chỉ truy vấn các tin đang mở (OPEN), tuyệt đối không đưa tin CLOSED vào prompt
-        List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
-        Map<Long, Job> openJobsById = new LinkedHashMap<>();
-        for (Job job : openJobs) {
-            openJobsById.put(job.getId(), job);
-        }
-
         int limit = req.effectiveLimit();
-        String systemPrompt = buildSystemPrompt();
-        String userPrompt = buildUserPrompt(req.cv(), openJobs, limit);
+        AiMatchCache.CacheKey cacheKey = aiMatchCache.keyOf(req.cv(), limit);
 
-        // AI-CHANGE: [J4] Gọi LLM và trích xuất JSON; nếu JSON lỗi/sai cấu trúc gốc thì retry đúng 1 lần (tối đa 2 lần gọi)
-        JsonNode root = callAndParseWithSingleRetry(systemPrompt, userPrompt);
-        return sanitizeAndMapResponse(root, openJobsById, limit);
+        // AI-CHANGE: [JA1] Trả ngay kết quả còn hạn từ cache, không gọi LLM
+        AiMatchResponse cached = aiMatchCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        // AI-CHANGE: [JA1] Khóa theo từng cacheKey để tránh request đồng thời cùng key gọi LLM trùng lặp
+        synchronized (aiMatchCache.lockFor(cacheKey)) {
+            AiMatchResponse doubleChecked = aiMatchCache.get(cacheKey);
+            if (doubleChecked != null) {
+                return doubleChecked;
+            }
+
+            if (!llmProperties.hasApiKey()) {
+                throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE",
+                        "Dịch vụ AI tạm thời không khả dụng");
+            }
+
+            // AI-CHANGE: [J2] Chỉ truy vấn các tin đang mở (OPEN), tuyệt đối không đưa tin CLOSED vào prompt
+            List<Job> openJobs = jobRepository.findByStatusOrderByIdAsc("OPEN");
+            Map<Long, Job> openJobsById = new LinkedHashMap<>();
+            for (Job job : openJobs) {
+                openJobsById.put(job.getId(), job);
+            }
+
+            String systemPrompt = buildSystemPrompt();
+            String userPrompt = buildUserPrompt(req.cv(), openJobs, limit);
+
+            // AI-CHANGE: [J4] Gọi LLM và trích xuất JSON; nếu JSON lỗi/sai cấu trúc gốc thì retry đúng 1 lần (tối đa 2 lần gọi)
+            JsonNode root = callAndParseWithSingleRetry(systemPrompt, userPrompt);
+            AiMatchResponse response = sanitizeAndMapResponse(root, openJobsById, limit);
+
+            // AI-CHANGE: [JA1] Chỉ lưu vào cache khi kết quả đã hợp lệ (không cache 502/503 hoặc đầu vào sai)
+            aiMatchCache.put(cacheKey, response);
+            return response;
+        }
     }
 
     // AI-CHANGE: [J2] Prompt hệ thống quy định vai trò, quy tắc chống bịa id và định dạng JSON bắt buộc (không ghép nội dung CV vào system)
